@@ -1,0 +1,216 @@
+import { asc, eq } from 'drizzle-orm';
+import { db } from './index.ts';
+import { diseases, fruits, treatments } from './schema.ts';
+import { ensureKnowledgeBaseSeeded } from './seed.ts';
+
+export async function listAllFruits() {
+  try {
+    await ensureKnowledgeBaseSeeded();
+    const allFruits = await db.select().from(fruits).orderBy(asc(fruits.id));
+    const allDiseases = await db
+      .select({ id: diseases.id, fruitId: diseases.fruitId, diseaseCategory: diseases.diseaseCategory })
+      .from(diseases);
+
+    const countByFruit = new Map<number, number>();
+    for (const d of allDiseases) {
+      countByFruit.set(d.fruitId, (countByFruit.get(d.fruitId) || 0) + 1);
+    }
+
+    return allFruits.map((f) => ({
+      ...f,
+      diseaseCount: countByFruit.get(f.id) || 0,
+    }));
+  } catch (error) {
+    console.error('Database query failed while listing fruits:', error);
+    throw new Error('Failed to load fruit catalog.', { cause: error });
+  }
+}
+
+export async function listDiseases(filters?: {
+  fruitId?: number;
+  fruitSlug?: string;
+  search?: string;
+  symptom?: string;
+  category?: string;
+}) {
+  try {
+    await ensureKnowledgeBaseSeeded();
+
+    const rows = await db
+      .select({
+        disease: diseases,
+        fruit: fruits,
+      })
+      .from(diseases)
+      .innerJoin(fruits, eq(diseases.fruitId, fruits.id))
+      .orderBy(asc(fruits.id), asc(diseases.id));
+
+    let result = rows.map((row) => ({
+      ...row.disease,
+      fruit: row.fruit,
+    }));
+
+    if (filters?.fruitId) {
+      result = result.filter((d) => d.fruitId === filters.fruitId);
+    }
+    if (filters?.fruitSlug) {
+      const slugLower = filters.fruitSlug.toLowerCase();
+      result = result.filter((d) => d.fruit.slug.toLowerCase() === slugLower);
+    }
+    if (filters?.category && filters.category !== 'all') {
+      const catLower = filters.category.toLowerCase();
+      result = result.filter((d) => d.diseaseCategory.toLowerCase() === catLower);
+    }
+    if (filters?.search) {
+      const q = filters.search.trim().toLowerCase();
+      if (q) {
+        result = result.filter(
+          (d) =>
+            d.diseaseName.toLowerCase().includes(q) ||
+            d.diseaseNameMr.toLowerCase().includes(q) ||
+            d.diseaseNameHi.toLowerCase().includes(q) ||
+            d.scientificName.toLowerCase().includes(q) ||
+            d.causalOrganism.toLowerCase().includes(q) ||
+            d.fruit.fruitName.toLowerCase().includes(q) ||
+            d.fruit.fruitNameMr.toLowerCase().includes(q) ||
+            d.fruit.fruitNameHi.toLowerCase().includes(q) ||
+            d.symptoms.toLowerCase().includes(q) ||
+            d.symptomsMr.toLowerCase().includes(q) ||
+            d.symptomsHi.toLowerCase().includes(q)
+        );
+      }
+    }
+    if (filters?.symptom) {
+      const s = filters.symptom.trim().toLowerCase();
+      if (s) {
+        result = result.filter(
+          (d) =>
+            d.symptoms.toLowerCase().includes(s) ||
+            d.earlySymptoms.toLowerCase().includes(s) ||
+            d.advancedSymptoms.toLowerCase().includes(s) ||
+            d.symptomsMr.toLowerCase().includes(s) ||
+            d.symptomsHi.toLowerCase().includes(s)
+        );
+      }
+    }
+
+    return result;
+  } catch (error) {
+    console.error('Database query failed while listing diseases:', error);
+    throw new Error('Failed to load disease catalog.', { cause: error });
+  }
+}
+
+export async function getDiseaseDetailByIdOrSlug(idOrSlug: string) {
+  try {
+    await ensureKnowledgeBaseSeeded();
+    const numericId = /^\d+$/.test(idOrSlug) ? Number(idOrSlug) : null;
+
+    const rows = await db
+      .select({
+        disease: diseases,
+        fruit: fruits,
+      })
+      .from(diseases)
+      .innerJoin(fruits, eq(diseases.fruitId, fruits.id))
+      .where(numericId !== null ? eq(diseases.id, numericId) : eq(diseases.slug, idOrSlug))
+      .limit(1);
+
+    if (!rows[0]) return null;
+
+    const diseaseTreatments = await db
+      .select()
+      .from(treatments)
+      .where(eq(treatments.diseaseId, rows[0].disease.id))
+      .orderBy(asc(treatments.id));
+
+    return {
+      ...rows[0].disease,
+      fruit: rows[0].fruit,
+      treatments: diseaseTreatments,
+    };
+  } catch (error) {
+    console.error('Database query failed while fetching disease details:', error);
+    throw new Error('Failed to load disease details.', { cause: error });
+  }
+}
+
+export async function getTreatmentsForDisease(idOrSlug: string) {
+  const detail = await getDiseaseDetailByIdOrSlug(idOrSlug);
+  if (!detail) return null;
+  return {
+    diseaseId: detail.id,
+    diseaseSlug: detail.slug,
+    diseaseName: detail.diseaseName,
+    diseaseNameMr: detail.diseaseNameMr,
+    diseaseNameHi: detail.diseaseNameHi,
+    fruitName: detail.fruit.fruitName,
+    culturalManagement: detail.culturalManagement,
+    culturalManagementMr: detail.culturalManagementMr,
+    culturalManagementHi: detail.culturalManagementHi,
+    biologicalManagement: detail.biologicalManagement,
+    biologicalManagementMr: detail.biologicalManagementMr,
+    biologicalManagementHi: detail.biologicalManagementHi,
+    integratedManagement: detail.integratedManagement,
+    integratedManagementMr: detail.integratedManagementMr,
+    integratedManagementHi: detail.integratedManagementHi,
+    treatments: detail.treatments,
+  };
+}
+
+export async function getPreventionForDisease(idOrSlug: string) {
+  const detail = await getDiseaseDetailByIdOrSlug(idOrSlug);
+  if (!detail) return null;
+  return {
+    diseaseId: detail.id,
+    diseaseSlug: detail.slug,
+    diseaseName: detail.diseaseName,
+    diseaseNameMr: detail.diseaseNameMr,
+    diseaseNameHi: detail.diseaseNameHi,
+    fruitName: detail.fruit.fruitName,
+    preventionMethods: detail.preventionMethods,
+    preventionMethodsMr: detail.preventionMethodsMr,
+    preventionMethodsHi: detail.preventionMethodsHi,
+    culturalManagement: detail.culturalManagement,
+    culturalManagementMr: detail.culturalManagementMr,
+    culturalManagementHi: detail.culturalManagementHi,
+    favorableEnvironment: detail.favorableEnvironment,
+    favorableEnvironmentMr: detail.favorableEnvironmentMr,
+    favorableEnvironmentHi: detail.favorableEnvironmentHi,
+    suitableWeather: detail.suitableWeather,
+    spreadMechanism: detail.spreadMechanism,
+    spreadMechanismMr: detail.spreadMechanismMr,
+    spreadMechanismHi: detail.spreadMechanismHi,
+  };
+}
+
+export async function listAllTreatmentsWithDisease() {
+  try {
+    await ensureKnowledgeBaseSeeded();
+    const rows = await db
+      .select({
+        treatment: treatments,
+        disease: diseases,
+        fruit: fruits,
+      })
+      .from(treatments)
+      .innerJoin(diseases, eq(treatments.diseaseId, diseases.id))
+      .innerJoin(fruits, eq(diseases.fruitId, fruits.id))
+      .orderBy(asc(fruits.id), asc(diseases.id), asc(treatments.id));
+
+    return rows.map((r) => ({
+      ...r.treatment,
+      diseaseSlug: r.disease.slug,
+      diseaseName: r.disease.diseaseName,
+      diseaseNameMr: r.disease.diseaseNameMr,
+      diseaseNameHi: r.disease.diseaseNameHi,
+      fruitSlug: r.fruit.slug,
+      fruitName: r.fruit.fruitName,
+      fruitNameMr: r.fruit.fruitNameMr,
+      fruitNameHi: r.fruit.fruitNameHi,
+    }));
+  } catch (error) {
+    console.error('Database query failed while listing treatments:', error);
+    throw new Error('Failed to load treatment records.', { cause: error });
+  }
+}

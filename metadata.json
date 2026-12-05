@@ -1,0 +1,6 @@
+{
+  "name": "Fruit Disease Detection and Classification System",
+  "description": "AI-based fruit and leaf disease detection, severity assessment, multilingual plant pathology encyclopedia, and verified disease management platform.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
