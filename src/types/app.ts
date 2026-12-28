@@ -218,6 +218,7 @@ export interface ModelStatusResponse {
   liveScreeningEngine: {
     name: string;
     status: string;
+    setupNote?: string | null;
     type: string;
     capabilities: string[];
     limitations: string;
@@ -232,4 +233,10 @@ export interface ModelStatusResponse {
     metrics: null | Record<string, number>;
     notes: string;
   }>;
+  fastApiService?: {
+    configured: boolean;
+    url: string | null;
+    reachable: boolean;
+    modelStatus: string;
+  };
 }

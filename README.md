@@ -60,18 +60,23 @@ This is a complete, full-stack agricultural AI platform designed to assist farme
 
 ---
 
-## 3. Running the Full-Stack Web Application
+## 3. Running the Full-Stack Web Application Locally (`http://localhost:3000`)
 
-1. Install dependencies:
+1. Install Node.js dependencies:
    ```bash
    npm install
    ```
-2. Configure environment variables (`GEMINI_API_KEY`, `SQL_HOST`, `SQL_DB_NAME`, `SQL_USER`, `SQL_PASSWORD`).
-3. Start development server on port 3000:
+2. Create a local server-side `.env` file from `.env.example` (`.env` is gitignored):
+   ```bash
+   cp .env.example .env
+   ```
+   Open `.env` and set your real `GEMINI_API_KEY` (and optional PostgreSQL `SQL_HOST`/`SQL_DB_NAME`/`SQL_USER`/`SQL_PASSWORD` or `DATABASE_URL`). Never put API keys in frontend code.
+3. Start the integrated Express + Vite development server on port `3000`:
    ```bash
    npm run dev
    ```
-4. Build and type-check for production:
+4. Open `http://localhost:3000` in your browser. Verify server configuration at `http://localhost:3000/api/health`.
+5. Build and type-check for production:
    ```bash
    npm run lint
    npm run build

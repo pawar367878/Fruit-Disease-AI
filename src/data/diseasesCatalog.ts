@@ -1,4 +1,4 @@
-import { ReferenceSource } from '../db/schema.ts';
+import type { ReferenceSource } from '../db/schema.ts';
 import { SPECIMEN_IMAGES } from './fruitsCatalog.ts';
 
 export interface TreatmentSeed {

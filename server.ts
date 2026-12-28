@@ -1,11 +1,13 @@
-import 'dotenv/config';
-import express, { Request, Response } from 'express';
+// MUST BE FIRST: loads .env and .env.local before any service modules initialize
+import './src/lib/env.ts';
+
+import express, { type Request, type Response } from 'express';
 import fs from 'fs';
 import path from 'path';
 import multer from 'multer';
 import { fileURLToPath } from 'url';
-import { createServer as createViteServer } from 'vite';
-import { optionalAuth, requireAuth, AuthRequest } from './src/middleware/auth.ts';
+import { optionalAuth, requireAuth, type AuthRequest } from './src/middleware/auth.ts';
+import { isDatabaseConfigured } from './src/db/index.ts';
 import { getUserByUid, updateUserProfile } from './src/db/users.ts';
 import {
   getDiseaseDetailByIdOrSlug,
@@ -24,7 +26,12 @@ import {
 } from './src/db/predictionsRepo.ts';
 import {
   analyzeFruitOrLeafImage,
+  FALLBACK_VISION_MODEL,
+  GeminiApiError,
+  GeminiConfigError,
+  isGeminiConfigured,
   LIVE_VISION_MODEL,
+  sanitizeLogMessage,
   validateImageMagicBytes,
 } from './src/lib/aiAnalyzer.ts';
 import { SPECIMEN_IMAGES } from './src/data/fruitsCatalog.ts';
@@ -34,6 +41,26 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
+
+// Build safe CORS origin allowlist for local development & configured APP_URL
+function getAllowedOrigins(): Set<string> {
+  const origins = new Set<string>([
+    `http://localhost:${PORT}`,
+    `http://127.0.0.1:${PORT}`,
+    'http://localhost:3000',
+    'http://127.0.0.1:3000',
+  ]);
+  if (process.env.APP_URL) {
+    origins.add(process.env.APP_URL.trim().replace(/\/$/, ''));
+  }
+  if (process.env.CORS_ORIGINS) {
+    for (const item of process.env.CORS_ORIGINS.split(',')) {
+      const cleaned = item.trim().replace(/\/$/, '');
+      if (cleaned) origins.add(cleaned);
+    }
+  }
+  return origins;
+}
 
 // Simple in-memory rate limiter for prediction routes (20 requests / minute per IP)
 const predictRateMap = new Map<string, { count: number; resetAt: number }>();
@@ -74,16 +101,77 @@ const SAMPLE_SPECIMEN_MAP: Record<string, string> = {
   pomegranate_blight: SPECIMEN_IMAGES.pomegranateBlight,
 };
 
+async function probeOptionalFastApiStatus(): Promise<{
+  configured: boolean;
+  url: string | null;
+  reachable: boolean;
+  modelStatus: string;
+}> {
+  const rawUrl = (process.env.PYTHON_API_URL || '').trim().replace(/\/$/, '');
+  if (!rawUrl) {
+    return {
+      configured: false,
+      url: null,
+      reachable: false,
+      modelStatus: 'Optional standalone FastAPI service not configured (PYTHON_API_URL unset).',
+    };
+  }
+
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 1500);
+    const res = await fetch(`${rawUrl}/health`, { signal: controller.signal });
+    clearTimeout(timer);
+    if (res.ok) {
+      const json = (await res.json()) as { model_status?: string };
+      return {
+        configured: true,
+        url: rawUrl,
+        reachable: true,
+        modelStatus: json.model_status || 'AI Model Not Trained Yet',
+      };
+    }
+    return {
+      configured: true,
+      url: rawUrl,
+      reachable: false,
+      modelStatus: `FastAPI returned HTTP ${res.status}`,
+    };
+  } catch {
+    return {
+      configured: true,
+      url: rawUrl,
+      reachable: false,
+      modelStatus: 'FastAPI service offline (start with uvicorn backend.main:app --port 8000)',
+    };
+  }
+}
+
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '2mb' }));
 
-  // Basic security headers safe for iframe preview
-  app.use((_req, res, next) => {
+  const allowedOrigins = getAllowedOrigins();
+
+  // Security headers + allowlisted CORS safe for localhost & iframe preview
+  app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-    next();
+
+    const origin = req.headers.origin;
+    if (origin && allowedOrigins.has(origin.replace(/\/$/, ''))) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+    }
+
+    if (req.method === 'OPTIONS') {
+      return res.sendStatus(204);
+    }
+    return next();
   });
 
   // ================= HEALTH & MODEL STATUS =================
@@ -91,22 +179,31 @@ async function startServer() {
     res.json({
       status: 'ok',
       service: 'Fruit Disease Detection and Classification System',
+      geminiConfigured: isGeminiConfigured(),
+      geminiModel: LIVE_VISION_MODEL,
+      geminiFallbackModel: FALLBACK_VISION_MODEL || null,
+      databaseConfigured: isDatabaseConfigured(),
       timestamp: new Date().toISOString(),
     });
   });
 
-  app.get('/api/models/status', (_req, res) => {
+  app.get('/api/models/status', async (_req, res) => {
     const efficientNetWeightsExist = fs.existsSync(
       path.resolve(__dirname, 'models/checkpoints/efficientnet_b0_best.pt')
     );
     const vitWeightsExist = fs.existsSync(
       path.resolve(__dirname, 'models/checkpoints/vit_base_patch16_best.pt')
     );
+    const geminiReady = isGeminiConfigured();
+    const fastApiService = await probeOptionalFastApiStatus();
 
     res.json({
       liveScreeningEngine: {
         name: `Multimodal Vision Screening (${LIVE_VISION_MODEL})`,
-        status: process.env.GEMINI_API_KEY ? 'active' : 'unconfigured',
+        status: geminiReady ? 'active' : 'unconfigured',
+        setupNote: geminiReady
+          ? null
+          : 'GEMINI_API_KEY is not configured on the server. Copy .env.example to .env, set GEMINI_API_KEY, and restart the server.',
         type: 'Live Server-Side Multimodal Vision AI',
         capabilities: [
           'Fruit & leaf identification against 17-crop extensible taxonomy',
@@ -145,6 +242,7 @@ async function startServer() {
             'Complete patch embedding, positional encoding, Transformer encoder fine-tuning, and head-to-head comparison pipeline provided in models/vit_model.py and evaluation/compare_models.py. Metrics are never fabricated prior to real dataset evaluation.',
         },
       ],
+      fastApiService,
     });
   });
 
@@ -294,7 +392,7 @@ async function startServer() {
 
         let savedRecordId: number | null = null;
         const shouldSave = req.body?.saveHistory !== 'false';
-        if (req.user?.uid && shouldSave) {
+        if (req.user?.uid && shouldSave && isDatabaseConfigured()) {
           try {
             const saved = await savePrediction({
               userUid: req.user.uid,
@@ -330,12 +428,28 @@ async function startServer() {
           matchedDisease,
         });
       } catch (error: unknown) {
-        console.error('Prediction endpoint failed:', error);
-        const message =
-          error instanceof Error
-            ? error.message
-            : 'Unable to analyze image right now. Please try again.';
-        return res.status(500).json({ error: message });
+        if (error instanceof GeminiConfigError) {
+          return res.status(error.statusCode).json({
+            error: error.message,
+            code: error.code,
+            retryable: error.retryable,
+          });
+        }
+        if (error instanceof GeminiApiError) {
+          if (error.retryable && (error.statusCode === 503 || error.statusCode === 429)) {
+            res.setHeader('Retry-After', '5');
+          }
+          return res.status(error.statusCode).json({
+            error: error.message,
+            code: error.code,
+            retryable: error.retryable,
+          });
+        }
+        console.error('Prediction endpoint failed:', sanitizeLogMessage(error));
+        return res.status(500).json({
+          error: 'Unable to analyze image right now. Please try again shortly.',
+          retryable: true,
+        });
       }
     };
 
@@ -444,6 +558,11 @@ async function startServer() {
     }
   });
 
+  // Explicit JSON 404 for unknown /api/* endpoints so they never fall through to SPA HTML
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
   // Handle multer file-size errors cleanly
   app.use((err: unknown, _req: Request, res: Response, next: express.NextFunction) => {
     if (err instanceof multer.MulterError) {
@@ -457,6 +576,7 @@ async function startServer() {
 
   // ================= VITE DEV / STATIC PROD =================
   if (!IS_PROD) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -471,7 +591,15 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Fruit Disease Detection System running on http://0.0.0.0:${PORT}`);
+    const geminiState = isGeminiConfigured()
+      ? `configured (${LIVE_VISION_MODEL})`
+      : 'NOT CONFIGURED — copy .env.example to .env and set GEMINI_API_KEY';
+    const dbState = isDatabaseConfigured()
+      ? 'PostgreSQL configured'
+      : 'local catalog fallback (set SQL_HOST/DATABASE_URL for full persistence)';
+    console.log(`Fruit Disease Detection System running at http://localhost:${PORT}`);
+    console.log(`  • Gemini Vision AI: ${geminiState}`);
+    console.log(`  • Knowledge Base DB: ${dbState}`);
   });
 }
 

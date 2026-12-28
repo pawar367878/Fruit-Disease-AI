@@ -1,18 +1,113 @@
 import { GoogleGenAI, Type } from '@google/genai';
-import { AttentionRegion } from '../db/schema.ts';
+import type { AttentionRegion } from '../db/schema.ts';
 import { FRUITS_CATALOG } from '../data/fruitsCatalog.ts';
 import { DISEASES_CATALOG } from '../data/diseasesCatalog.ts';
 
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: {
-    headers: {
-      'User-Agent': 'aistudio-build',
-    },
-  },
-});
+export const LIVE_VISION_MODEL =
+  (process.env.GEMINI_MODEL || 'gemini-4-hydrogen').trim() || 'gemini-4-hydrogen';
 
-export const LIVE_VISION_MODEL = 'gemini-4-hydrogen';
+// Compatible non-paid fallback multimodal vision model used only when the primary model
+// is temporarily unavailable (HTTP 503, 429, 5xx, or timeout). Set GEMINI_FALLBACK_MODEL=""
+// in .env to disable automatic model fallback.
+export const FALLBACK_VISION_MODEL =
+  process.env.GEMINI_FALLBACK_MODEL !== undefined
+    ? process.env.GEMINI_FALLBACK_MODEL.trim()
+    : 'gemini-3.1-flash-lite';
+
+export const MAX_RETRY_ATTEMPTS = 3;
+const INITIAL_BACKOFF_MS = 600;
+const MAX_BACKOFF_MS = 5000;
+const REQUEST_TIMEOUT_MS = (() => {
+  const raw = Number(process.env.GEMINI_TIMEOUT_MS);
+  return Number.isFinite(raw) && raw >= 5000 ? Math.min(raw, 60_000) : 15_000;
+})();
+
+export const TEMPORARY_UNAVAILABLE_MESSAGE =
+  'AI screening is temporarily unavailable due to high server demand. Please try again shortly.';
+
+const PLACEHOLDER_KEYS = new Set([
+  '',
+  'MY_GEMINI_API_KEY',
+  'YOUR_GEMINI_API_KEY',
+  'YOUR_GEMINI_API_KEY_HERE',
+  'your_gemini_api_key_here',
+  'your_api_key_here',
+  'REPLACE_ME',
+]);
+
+/**
+ * Redacts API keys, bearer tokens, and URL query key parameters before writing error logs.
+ */
+export function sanitizeLogMessage(raw: unknown): string {
+  const text = raw instanceof Error ? `${raw.name}: ${raw.message}` : String(raw);
+  return text
+    .replace(/AIza[0-9A-Za-z\-_]{10,}/g, '[REDACTED_API_KEY]')
+    .replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, 'Bearer [REDACTED]')
+    .replace(/([?&](?:key|api_key|apiKey)=)[^&\s]+/gi, '$1[REDACTED]');
+}
+
+export class GeminiConfigError extends Error {
+  public readonly statusCode = 503;
+  public readonly code = 'GEMINI_API_KEY_MISSING';
+  public readonly retryable = false;
+
+  constructor(message?: string) {
+    super(
+      message ||
+        'AI analysis service is not configured (missing GEMINI_API_KEY on server). Create a server-side .env file from .env.example, set GEMINI_API_KEY, and restart the server.'
+    );
+    this.name = 'GeminiConfigError';
+  }
+}
+
+export class GeminiApiError extends Error {
+  public readonly statusCode: number;
+  public readonly code: string;
+  public readonly retryable: boolean;
+
+  constructor(message: string, statusCode = 502, code = 'GEMINI_API_ERROR', retryable = false) {
+    super(message);
+    this.name = 'GeminiApiError';
+    this.statusCode = statusCode;
+    this.code = code;
+    this.retryable = retryable;
+  }
+}
+
+export function getConfiguredGeminiKey(): string | null {
+  const raw = (process.env.GEMINI_API_KEY || '').trim();
+  if (!raw || PLACEHOLDER_KEYS.has(raw) || raw.toLowerCase().includes('my_gemini_api_key')) {
+    return null;
+  }
+  return raw;
+}
+
+export function isGeminiConfigured(): boolean {
+  return getConfiguredGeminiKey() !== null;
+}
+
+let cachedClient: GoogleGenAI | null = null;
+let cachedKeyUsed: string | null = null;
+
+function getGeminiClient(): GoogleGenAI {
+  const apiKey = getConfiguredGeminiKey();
+  if (!apiKey) {
+    throw new GeminiConfigError();
+  }
+  if (!cachedClient || cachedKeyUsed !== apiKey) {
+    cachedClient = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+        timeout: REQUEST_TIMEOUT_MS,
+      },
+    });
+    cachedKeyUsed = apiKey;
+  }
+  return cachedClient;
+}
 
 export interface VisionDiagnosisOutput {
   isAgriculturalPlantImage: boolean;
@@ -81,14 +176,262 @@ const CATALOG_DISEASES_LIST = DISEASES_CATALOG.map(
   (d) => `${d.slug} => Fruit: ${d.fruitSlug} | Name: ${d.diseaseName} (${d.scientificName}, ${d.diseaseCategory})`
 ).join('\n');
 
+function extractHttpStatus(error: unknown): number | null {
+  if (!error || typeof error !== 'object') return null;
+  const candidate = error as {
+    status?: unknown;
+    statusCode?: unknown;
+    code?: unknown;
+    response?: { status?: unknown };
+  };
+  for (const val of [candidate.status, candidate.statusCode, candidate.response?.status]) {
+    if (typeof val === 'number' && val >= 100 && val < 600) {
+      return val;
+    }
+  }
+  const msg = error instanceof Error ? error.message : String(error);
+  const match = msg.match(/\b(400|401|403|404|408|429|500|502|503|504)\b/);
+  return match ? Number(match[1]) : null;
+}
+
+function isNonRetryableAuthOrConfigError(error: unknown): boolean {
+  const status = extractHttpStatus(error);
+  if (status === 400 || status === 401 || status === 403 || status === 404) {
+    return true;
+  }
+  const upper = sanitizeLogMessage(error).toUpperCase();
+  return (
+    upper.includes('API_KEY_INVALID') ||
+    upper.includes('API KEY NOT VALID') ||
+    upper.includes('PERMISSION_DENIED') ||
+    upper.includes('INVALID_ARGUMENT')
+  );
+}
+
+function isTemporaryUpstreamError(error: unknown): boolean {
+  if (isNonRetryableAuthOrConfigError(error)) {
+    return false;
+  }
+  const status = extractHttpStatus(error);
+  if (status === 429 || status === 408 || (status !== null && status >= 500 && status <= 599)) {
+    return true;
+  }
+  const upper = sanitizeLogMessage(error).toUpperCase();
+  return (
+    upper.includes('UNAVAILABLE') ||
+    upper.includes('HIGH DEMAND') ||
+    upper.includes('OVERLOADED') ||
+    upper.includes('RESOURCE_EXHAUSTED') ||
+    upper.includes('RATE LIMIT') ||
+    upper.includes('QUOTA') ||
+    upper.includes('DEADLINE_EXCEEDED') ||
+    upper.includes('ECONNRESET') ||
+    upper.includes('ETIMEDOUT') ||
+    upper.includes('FETCH FAILED') ||
+    upper.includes('TIMED OUT') ||
+    upper.includes('ABORTERROR') ||
+    upper.includes('ABORTED')
+  );
+}
+
+function mapUpstreamGeminiError(error: unknown, attemptedModel: string): GeminiApiError {
+  const safeMsg = sanitizeLogMessage(error);
+  const upper = safeMsg.toUpperCase();
+  const status = extractHttpStatus(error);
+
+  if (
+    upper.includes('API_KEY_INVALID') ||
+    upper.includes('API KEY NOT VALID') ||
+    upper.includes('PERMISSION_DENIED') ||
+    status === 403 ||
+    status === 401
+  ) {
+    return new GeminiApiError(
+      'The configured GEMINI_API_KEY on the server was rejected by the Gemini API. Please verify your API key in the server .env file or runtime Secrets settings and restart the server.',
+      503,
+      'GEMINI_API_KEY_INVALID',
+      false
+    );
+  }
+
+  if (status === 404 || upper.includes('NOT_FOUND')) {
+    return new GeminiApiError(
+      `Configured Gemini model "${attemptedModel}" is not available for the current API key. Set a supported model or verify GEMINI_MODEL in .env.`,
+      502,
+      'GEMINI_MODEL_NOT_FOUND',
+      false
+    );
+  }
+
+  if (
+    status === 429 ||
+    upper.includes('RESOURCE_EXHAUSTED') ||
+    upper.includes('QUOTA') ||
+    upper.includes('RATE LIMIT')
+  ) {
+    return new GeminiApiError(TEMPORARY_UNAVAILABLE_MESSAGE, 429, 'GEMINI_QUOTA_EXCEEDED', true);
+  }
+
+  if (
+    status === 503 ||
+    status === 502 ||
+    status === 504 ||
+    status === 500 ||
+    status === 408 ||
+    isTemporaryUpstreamError(error)
+  ) {
+    return new GeminiApiError(
+      TEMPORARY_UNAVAILABLE_MESSAGE,
+      503,
+      'GEMINI_TEMPORARILY_UNAVAILABLE',
+      true
+    );
+  }
+
+  return new GeminiApiError(TEMPORARY_UNAVAILABLE_MESSAGE, 502, 'GEMINI_UPSTREAM_ERROR', true);
+}
+
+function computeBackoffMs(retryNumber: number): number {
+  const exponential = Math.min(MAX_BACKOFF_MS, INITIAL_BACKOFF_MS * Math.pow(2, retryNumber - 1));
+  const jitter = Math.floor(Math.random() * 250);
+  return exponential + jitter;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function callWithTimeout<T>(
+  operation: (signal: AbortSignal) => Promise<T>,
+  timeoutMs: number
+): Promise<T> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  try {
+    return await Promise.race([
+      operation(controller.signal),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          controller.abort();
+          reject(new Error(`AI vision request timed out after ${timeoutMs}ms.`));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function generateWithRetries<T>(
+  modelName: string,
+  operation: (signal: AbortSignal) => Promise<T>,
+  maxRetries: number
+): Promise<T> {
+  let lastError: unknown;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    try {
+      return await callWithTimeout(operation, REQUEST_TIMEOUT_MS);
+    } catch (error) {
+      lastError = error;
+      const status = extractHttpStatus(error);
+      const retryable = isTemporaryUpstreamError(error);
+      const isLastAttempt = attempt >= maxRetries;
+
+      console.warn(
+        `[Gemini Vision] Attempt ${attempt + 1}/${maxRetries + 1} failed for model "${modelName}" (status=${status ?? 'n/a'}, retryable=${retryable}): ${sanitizeLogMessage(error)}`
+      );
+
+      if (!retryable || isLastAttempt) {
+        throw error;
+      }
+
+      const delayMs = computeBackoffMs(attempt + 1);
+      await sleep(delayMs);
+    }
+  }
+
+  throw lastError;
+}
+
+const RESPONSE_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    isAgriculturalPlantImage: { type: Type.BOOLEAN },
+    imageQualityStatus: {
+      type: Type.STRING,
+      description: 'One of: good, acceptable, poor_blurry, poor_lighting, invalid_subject',
+    },
+    qualityNotes: { type: Type.STRING },
+    fruitSlug: { type: Type.STRING },
+    fruitName: { type: Type.STRING },
+    isSupportedFruit: { type: Type.BOOLEAN },
+    subjectType: {
+      type: Type.STRING,
+      description: 'One of: fruit, leaf, fruit_and_leaf, unknown, invalid',
+    },
+    healthStatus: {
+      type: Type.STRING,
+      description: 'One of: healthy, diseased, unknown, rejected',
+    },
+    diseaseSlug: { type: Type.STRING },
+    diseaseName: { type: Type.STRING },
+    confidenceScore: {
+      type: Type.NUMBER,
+      description: 'Conservative visual confidence between 0.0 and 0.99',
+    },
+    severityCategory: {
+      type: Type.STRING,
+      description: 'One of: Healthy, Mild, Moderate, Severe, Not Assessed',
+    },
+    severityExplanation: { type: Type.STRING },
+    visualObservations: { type: Type.STRING },
+    differentialNotes: { type: Type.STRING },
+    uncertaintyNote: { type: Type.STRING },
+    attentionRegions: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          x: { type: Type.NUMBER },
+          y: { type: Type.NUMBER },
+          width: { type: Type.NUMBER },
+          height: { type: Type.NUMBER },
+          intensity: { type: Type.NUMBER },
+          label: { type: Type.STRING },
+        },
+        required: ['x', 'y', 'width', 'height', 'intensity', 'label'],
+      },
+    },
+  },
+  required: [
+    'isAgriculturalPlantImage',
+    'imageQualityStatus',
+    'qualityNotes',
+    'fruitSlug',
+    'fruitName',
+    'isSupportedFruit',
+    'subjectType',
+    'healthStatus',
+    'diseaseSlug',
+    'diseaseName',
+    'confidenceScore',
+    'severityCategory',
+    'severityExplanation',
+    'visualObservations',
+    'differentialNotes',
+    'uncertaintyNote',
+    'attentionRegions',
+  ],
+};
+
 export async function analyzeFruitOrLeafImage(
   imageBuffer: Buffer,
   mimeType: string,
   focusMode: 'full' | 'severity' = 'full'
 ): Promise<VisionDiagnosisOutput> {
-  if (!process.env.GEMINI_API_KEY) {
-    throw new Error('AI analysis service is not configured (missing GEMINI_API_KEY on server).');
-  }
+  const ai = getGeminiClient();
 
   const startedAt = Date.now();
   const base64Data = imageBuffer.toString('base64');
@@ -115,101 +458,95 @@ ${CATALOG_DISEASES_LIST}`;
       ? 'Perform a visual plant pathology screening and conservative visible severity assessment on this image. Highlight visible lesion or symptom regions using normalized 0-100 coordinates and explain any visual limitations.'
       : 'Analyze this uploaded image: verify if it is a clear fruit or fruit-leaf photograph, identify the fruit category and plant part, detect whether it appears healthy or shows visible disease symptoms matching the verified catalog, provide conservative visual severity assessment, and locate visible focal regions (0-100 coordinates).';
 
-  const response = await ai.models.generateContent({
-    model: LIVE_VISION_MODEL,
-    contents: {
-      parts: [
-        {
-          inlineData: {
-            mimeType,
-            data: base64Data,
-          },
-        },
-        { text: promptText },
-      ],
-    },
-    config: {
-      systemInstruction,
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          isAgriculturalPlantImage: { type: Type.BOOLEAN },
-          imageQualityStatus: {
-            type: Type.STRING,
-            description: 'One of: good, acceptable, poor_blurry, poor_lighting, invalid_subject',
-          },
-          qualityNotes: { type: Type.STRING },
-          fruitSlug: { type: Type.STRING },
-          fruitName: { type: Type.STRING },
-          isSupportedFruit: { type: Type.BOOLEAN },
-          subjectType: {
-            type: Type.STRING,
-            description: 'One of: fruit, leaf, fruit_and_leaf, unknown, invalid',
-          },
-          healthStatus: {
-            type: Type.STRING,
-            description: 'One of: healthy, diseased, unknown, rejected',
-          },
-          diseaseSlug: { type: Type.STRING },
-          diseaseName: { type: Type.STRING },
-          confidenceScore: {
-            type: Type.NUMBER,
-            description: 'Conservative visual confidence between 0.0 and 0.99',
-          },
-          severityCategory: {
-            type: Type.STRING,
-            description: 'One of: Healthy, Mild, Moderate, Severe, Not Assessed',
-          },
-          severityExplanation: { type: Type.STRING },
-          visualObservations: { type: Type.STRING },
-          differentialNotes: { type: Type.STRING },
-          uncertaintyNote: { type: Type.STRING },
-          attentionRegions: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                x: { type: Type.NUMBER },
-                y: { type: Type.NUMBER },
-                width: { type: Type.NUMBER },
-                height: { type: Type.NUMBER },
-                intensity: { type: Type.NUMBER },
-                label: { type: Type.STRING },
-              },
-              required: ['x', 'y', 'width', 'height', 'intensity', 'label'],
+  const invokeModel = (model: string, abortSignal: AbortSignal) =>
+    ai.models.generateContent({
+      model,
+      contents: {
+        parts: [
+          {
+            inlineData: {
+              mimeType,
+              data: base64Data,
             },
           },
-        },
-        required: [
-          'isAgriculturalPlantImage',
-          'imageQualityStatus',
-          'qualityNotes',
-          'fruitSlug',
-          'fruitName',
-          'isSupportedFruit',
-          'subjectType',
-          'healthStatus',
-          'diseaseSlug',
-          'diseaseName',
-          'confidenceScore',
-          'severityCategory',
-          'severityExplanation',
-          'visualObservations',
-          'differentialNotes',
-          'uncertaintyNote',
-          'attentionRegions',
+          { text: promptText },
         ],
       },
-    },
-  });
+      config: {
+        systemInstruction,
+        responseMimeType: 'application/json',
+        responseSchema: RESPONSE_SCHEMA,
+        abortSignal,
+      },
+    });
+
+  let response;
+  let activeModelUsed = LIVE_VISION_MODEL;
+  let usedFallback = false;
+
+  try {
+    response = await generateWithRetries(
+      LIVE_VISION_MODEL,
+      (signal) => invokeModel(LIVE_VISION_MODEL, signal),
+      MAX_RETRY_ATTEMPTS
+    );
+  } catch (primaryError) {
+    const canTryFallback =
+      Boolean(FALLBACK_VISION_MODEL) &&
+      FALLBACK_VISION_MODEL !== LIVE_VISION_MODEL &&
+      isTemporaryUpstreamError(primaryError);
+
+    if (!canTryFallback) {
+      if (primaryError instanceof GeminiConfigError || primaryError instanceof GeminiApiError) {
+        throw primaryError;
+      }
+      throw mapUpstreamGeminiError(primaryError, LIVE_VISION_MODEL);
+    }
+
+    console.warn(
+      `[Gemini Vision] Primary model "${LIVE_VISION_MODEL}" remained unavailable after ${MAX_RETRY_ATTEMPTS} retries. Switching to configured fallback model "${FALLBACK_VISION_MODEL}".`
+    );
+
+    try {
+      response = await generateWithRetries(
+        FALLBACK_VISION_MODEL,
+        (signal) => invokeModel(FALLBACK_VISION_MODEL, signal),
+        1
+      );
+      activeModelUsed = FALLBACK_VISION_MODEL;
+      usedFallback = true;
+    } catch (fallbackError) {
+      console.error(
+        `[Gemini Vision] Fallback model "${FALLBACK_VISION_MODEL}" also failed: ${sanitizeLogMessage(fallbackError)}`
+      );
+      if (fallbackError instanceof GeminiConfigError || fallbackError instanceof GeminiApiError) {
+        throw fallbackError;
+      }
+      throw mapUpstreamGeminiError(fallbackError, FALLBACK_VISION_MODEL);
+    }
+  }
 
   const rawText = (response.text ?? '').trim();
   if (!rawText) {
-    throw new Error('AI vision model returned an empty response. Please try again with a clearer image.');
+    throw new GeminiApiError(
+      TEMPORARY_UNAVAILABLE_MESSAGE,
+      502,
+      'GEMINI_EMPTY_RESPONSE',
+      true
+    );
   }
 
-  const parsed = JSON.parse(rawText) as Omit<VisionDiagnosisOutput, 'modelName' | 'inferenceTimeMs'>;
+  let parsed: Omit<VisionDiagnosisOutput, 'modelName' | 'inferenceTimeMs'>;
+  try {
+    parsed = JSON.parse(rawText) as Omit<VisionDiagnosisOutput, 'modelName' | 'inferenceTimeMs'>;
+  } catch {
+    throw new GeminiApiError(
+      'AI vision model returned an unexpected response format. Please retry the screening.',
+      502,
+      'GEMINI_INVALID_JSON',
+      true
+    );
+  }
 
   const validFruitSlugs = new Set(FRUITS_CATALOG.map((f) => f.slug));
   const validDiseaseSlugs = new Set(DISEASES_CATALOG.map((d) => d.slug));
@@ -257,7 +594,9 @@ ${CATALOG_DISEASES_LIST}`;
     differentialNotes: parsed.differentialNotes || '',
     uncertaintyNote: finalUncertaintyNote,
     attentionRegions: finalHealthStatus === 'rejected' ? [] : normalizedRegions,
-    modelName: `Live Vision Screening (${LIVE_VISION_MODEL})`,
+    modelName: usedFallback
+      ? `Live Vision Screening (${activeModelUsed} fallback)`
+      : `Live Vision Screening (${activeModelUsed})`,
     inferenceTimeMs: Date.now() - startedAt,
   };
 }

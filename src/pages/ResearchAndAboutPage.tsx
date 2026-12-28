@@ -85,15 +85,29 @@ export const ResearchAndAboutPage: React.FC<ResearchAndAboutPageProps> = ({
           {/* Live Inference vs Local PyTorch Transparency */}
           <section className="grid grid-cols-1 gap-6 lg:grid-cols-3">
             <div className="border border-emerald-800/30 bg-white p-6">
-              <div className="text-xs font-semibold text-emerald-900">
-                Active Live Screening Engine
+              <div
+                className={`text-xs font-semibold ${
+                  modelStatus?.liveScreeningEngine.status === 'unconfigured'
+                    ? 'text-amber-800'
+                    : 'text-emerald-900'
+                }`}
+              >
+                {modelStatus?.liveScreeningEngine.status === 'unconfigured'
+                  ? 'Live Screening Engine — Setup Required'
+                  : 'Active Live Screening Engine'}
               </div>
               <h2 className="mt-1.5 font-display text-lg font-bold text-slate-900">
                 {modelStatus?.liveScreeningEngine.name || 'Multimodal Vision Screening'}
               </h2>
-              <p className="mt-2 text-xs leading-relaxed text-slate-600">
-                Powers real-time image quality checks, unrelated-image rejection, fruit/leaf identification, conservative severity screening, and visual attention localization on the Detect page.
-              </p>
+              {modelStatus?.liveScreeningEngine.setupNote ? (
+                <p className="mt-2 border border-amber-200 bg-amber-50 p-3 text-xs leading-relaxed text-amber-950">
+                  {modelStatus.liveScreeningEngine.setupNote}
+                </p>
+              ) : (
+                <p className="mt-2 text-xs leading-relaxed text-slate-600">
+                  Powers real-time image quality checks, unrelated-image rejection, fruit/leaf identification, conservative severity screening, and visual attention localization on the Detect page.
+                </p>
+              )}
               <ul className="mt-4 space-y-1.5 text-xs text-slate-700">
                 {(modelStatus?.liveScreeningEngine.capabilities || []).map((cap) => (
                   <li key={cap} className="flex items-start gap-2">

@@ -1,6 +1,6 @@
 import { and, desc, eq } from 'drizzle-orm';
 import { db } from './index.ts';
-import { AttentionRegion, predictions } from './schema.ts';
+import { predictions, type AttentionRegion } from './schema.ts';
 
 export interface SavePredictionInput {
   userUid: string;

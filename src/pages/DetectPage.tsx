@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   FileWarning,
   Loader2,
+  RotateCw,
   ShieldAlert,
   Upload,
 } from 'lucide-react';
@@ -42,6 +43,8 @@ export const DetectPage: React.FC<DetectPageProps> = ({
   const t = UI_TEXT[lang];
   const { user, getIdToken, signInWithGoogle } = useAuth();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const inFlightRef = useRef(false);
+  const lastModeRef = useRef<'full' | 'severity'>('full');
 
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [selectedSampleKey, setSelectedSampleKey] = useState<string | null>(null);
@@ -49,12 +52,15 @@ export const DetectPage: React.FC<DetectPageProps> = ({
   const [dragOver, setDragOver] = useState(false);
   const [loadingMode, setLoadingMode] = useState<'full' | 'severity' | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [errorRetryable, setErrorRetryable] = useState(false);
 
   const [prediction, setPrediction] = useState<PredictionResult | null>(null);
   const [matchedDisease, setMatchedDisease] = useState<DiseaseDetailRecord | null>(null);
 
   const handleFileChosen = (file: File | null) => {
+    if (inFlightRef.current) return;
     setErrorMsg(null);
+    setErrorRetryable(false);
     if (!file) return;
 
     const allowed = ['image/jpeg', 'image/png', 'image/webp'];
@@ -82,7 +88,9 @@ export const DetectPage: React.FC<DetectPageProps> = ({
   };
 
   const handleSelectSample = (sampleKey: string, imageUrl: string) => {
+    if (inFlightRef.current) return;
     setErrorMsg(null);
+    setErrorRetryable(false);
     setSelectedFile(null);
     setSelectedSampleKey(sampleKey);
     setLocalPreview(imageUrl);
@@ -91,13 +99,23 @@ export const DetectPage: React.FC<DetectPageProps> = ({
   };
 
   const runAnalysis = async (mode: 'full' | 'severity') => {
+    // Synchronous ref guard prevents duplicate API calls on rapid double-clicks
+    if (inFlightRef.current) return;
+
     if (!selectedFile && !selectedSampleKey) {
       setErrorMsg('Please upload a fruit or leaf photograph or pick a sample specimen first.');
+      setErrorRetryable(false);
       return;
     }
 
+    inFlightRef.current = true;
+    lastModeRef.current = mode;
     setErrorMsg(null);
+    setErrorRetryable(false);
     setLoadingMode(mode);
+
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 120_000);
 
     try {
       const token = await getIdToken();
@@ -112,6 +130,7 @@ export const DetectPage: React.FC<DetectPageProps> = ({
           method: 'POST',
           headers: token ? { Authorization: `Bearer ${token}` } : undefined,
           body: formData,
+          signal: controller.signal,
         });
       } else {
         res = await fetch(endpoint, {
@@ -124,19 +143,81 @@ export const DetectPage: React.FC<DetectPageProps> = ({
             sampleKey: selectedSampleKey,
             saveHistory: 'true',
           }),
+          signal: controller.signal,
         });
       }
 
-      const data = await res.json();
+      const rawText = await res.text();
+      let data: {
+        error?: string;
+        code?: string;
+        retryable?: boolean;
+        prediction?: PredictionResult;
+        matchedDisease?: DiseaseDetailRecord | null;
+      } = {};
+      if (rawText) {
+        try {
+          data = JSON.parse(rawText);
+        } catch {
+          setErrorRetryable(res.status >= 500 || res.status === 429);
+          throw new Error(
+            res.status >= 500 || res.status === 429
+              ? 'AI screening is temporarily unavailable due to high server demand. Please try again shortly.'
+              : `Server returned an unexpected response (HTTP ${res.status}). Ensure the Express backend is running on http://localhost:3000.`
+          );
+        }
+      }
+
       if (!res.ok) {
-        throw new Error(data.error || 'Image analysis failed.');
+        if (data.code === 'GEMINI_API_KEY_MISSING' || data.code === 'GEMINI_API_KEY_INVALID') {
+          setErrorRetryable(false);
+          throw new Error(
+            data.error ||
+              'Server AI screening is not configured yet. Add GEMINI_API_KEY to your server-side .env file and restart npm run dev.'
+          );
+        }
+        const isHighDemand =
+          data.code === 'GEMINI_TEMPORARILY_UNAVAILABLE' ||
+          data.code === 'GEMINI_QUOTA_EXCEEDED' ||
+          data.code === 'GEMINI_EMPTY_RESPONSE' ||
+          res.status === 503 ||
+          res.status === 429 ||
+          res.status === 502 ||
+          res.status === 504;
+        setErrorRetryable(Boolean(data.retryable || isHighDemand));
+        throw new Error(
+          isHighDemand
+            ? 'AI screening is temporarily unavailable due to high server demand. Please try again shortly.'
+            : data.error || `Image analysis failed (HTTP ${res.status}).`
+        );
+      }
+
+      if (!data.prediction) {
+        setErrorRetryable(true);
+        throw new Error('Server did not return a prediction payload. Please try again.');
       }
 
       setPrediction(data.prediction);
       setMatchedDisease(data.matchedDisease || null);
     } catch (err: unknown) {
-      setErrorMsg(err instanceof Error ? err.message : 'Unable to analyze image right now.');
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setErrorRetryable(true);
+        setErrorMsg(
+          'AI screening is temporarily unavailable due to high server demand. Please try again shortly.'
+        );
+      } else {
+        if (err instanceof TypeError) {
+          setErrorRetryable(true);
+        }
+        setErrorMsg(
+          err instanceof Error
+            ? err.message
+            : 'AI screening is temporarily unavailable due to high server demand. Please try again shortly.'
+        );
+      }
     } finally {
+      window.clearTimeout(timeoutId);
+      inFlightRef.current = false;
       setLoadingMode(null);
     }
   };
@@ -216,8 +297,9 @@ export const DetectPage: React.FC<DetectPageProps> = ({
                     </span>
                     <button
                       type="button"
+                      disabled={loadingMode !== null}
                       onClick={() => fileInputRef.current?.click()}
-                      className="whitespace-nowrap shrink-0 font-semibold text-emerald-900 hover:underline"
+                      className="whitespace-nowrap shrink-0 font-semibold text-emerald-900 hover:underline disabled:cursor-not-allowed disabled:opacity-50"
                     >
                       Change image
                     </button>
@@ -253,9 +335,22 @@ export const DetectPage: React.FC<DetectPageProps> = ({
             </div>
 
             {errorMsg && (
-              <div className="mt-4 flex items-start gap-2.5 border border-red-200 bg-red-50 p-3.5 text-xs text-red-800">
-                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-                <span>{errorMsg}</span>
+              <div className="mt-4 flex items-start justify-between gap-3 border border-red-200 bg-red-50 p-3.5 text-xs text-red-800">
+                <div className="flex items-start gap-2.5">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                  <span className="leading-relaxed">{errorMsg}</span>
+                </div>
+                {errorRetryable && (selectedFile || selectedSampleKey) && (
+                  <button
+                    type="button"
+                    disabled={loadingMode !== null}
+                    onClick={() => runAnalysis(lastModeRef.current)}
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded border border-red-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-red-800 transition-colors hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <RotateCw className="h-3 w-3" />
+                    <span>Retry</span>
+                  </button>
+                )}
               </div>
             )}
 
@@ -295,8 +390,9 @@ export const DetectPage: React.FC<DetectPageProps> = ({
                 <button
                   key={sample.key}
                   type="button"
+                  disabled={loadingMode !== null}
                   onClick={() => handleSelectSample(sample.key, sample.image)}
-                  className={`group overflow-hidden border text-left transition-colors ${
+                  className={`group overflow-hidden border text-left transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${
                     selectedSampleKey === sample.key
                       ? 'border-emerald-800 ring-1 ring-emerald-800'
                       : 'border-slate-200 hover:border-slate-400'
